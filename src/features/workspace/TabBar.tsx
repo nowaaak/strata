@@ -1,4 +1,5 @@
 import { FileCode2Icon, Loader2Icon, PlusIcon, Table2Icon, UnplugIcon, XIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { closeWorkspaceTab } from "@/features/connections/connect";
@@ -10,6 +11,17 @@ import { useShortcutLabel } from "@/features/settings/useShortcuts";
 import { useT } from "@/i18n";
 import { tabTitle, useWorkspace } from "./workspaceStore";
 
+const FADE = "24px";
+
+function edgeMask(start: boolean, end: boolean): string | undefined {
+    if (!start && !end) {
+        return undefined;
+    }
+    const from = start ? `transparent 0, #000 ${FADE}` : "#000 0";
+    const to = end ? `#000 calc(100% - ${FADE}), transparent 100%` : "#000 100%";
+    return `linear-gradient(to right, ${from}, ${to})`;
+}
+
 export function TabBar() {
     const t = useT();
     const shortcut = useShortcutLabel();
@@ -18,13 +30,58 @@ export function TabBar() {
     const runs = useRuns((state) => state.runs);
     const profiles = useProfiles().data ?? [];
     const active = tabs.find((tab) => tab.id === activeTabId);
+    const listRef = useRef<HTMLDivElement>(null);
+    const [overflow, setOverflow] = useState({ start: false, end: false });
+
+    const measure = useCallback(() => {
+        const list = listRef.current;
+        if (!list) {
+            return;
+        }
+        const max = list.scrollWidth - list.clientWidth;
+        const start = list.scrollLeft > 1;
+        const end = list.scrollLeft < max - 1;
+        setOverflow((current) =>
+            current.start === start && current.end === end ? current : { start, end },
+        );
+    }, []);
+
+    useEffect(() => {
+        const list = listRef.current;
+        if (!list) {
+            return;
+        }
+        const observer = new ResizeObserver(measure);
+        observer.observe(list);
+        list.addEventListener("scroll", measure, { passive: true });
+        return () => {
+            observer.disconnect();
+            list.removeEventListener("scroll", measure);
+        };
+    }, [measure]);
+
+    useEffect(() => {
+        listRef.current
+            ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+            ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        measure();
+    }, [activeTabId, tabs.length, measure]);
+
+    const mask = edgeMask(overflow.start, overflow.end);
 
     return (
         <div className="flex h-9 shrink-0 items-stretch border-b">
             <div
+                ref={listRef}
                 role="tablist"
                 aria-label={t.app.tabs.label}
-                className="flex min-w-0 flex-1 overflow-x-auto"
+                onWheel={(event) => {
+                    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+                        event.currentTarget.scrollLeft += event.deltaY;
+                    }
+                }}
+                style={{ maskImage: mask, WebkitMaskImage: mask }}
+                className="flex min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
                 {tabs.map((tab) => {
                     const selected = tab.id === activeTabId;
