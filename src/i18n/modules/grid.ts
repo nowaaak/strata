@@ -12,6 +12,9 @@ export const de = {
     tooLargeDescription: (limit: number) =>
         `Kopiert werden höchstens ${n(limit, "Zeile", "Zeilen")}. Für mehr bitte exportieren.`,
     copiedRows: (rows: number) => `${n(rows, "Zeile", "Zeilen")} kopiert`,
+    mixedColumns: "Auswahl kann nicht kopiert werden",
+    mixedColumnsDescription:
+        "Die markierten Bereiche umfassen unterschiedliche Spalten. Bitte nur ganze Zeilen oder Bereiche mit denselben Spalten auswählen.",
     editCell: (column: string) => `${column} bearbeiten`,
     loadFailed: "Zeilen konnten nicht geladen werden",
     keys: {
@@ -34,6 +37,9 @@ export const en: typeof de = {
     tooLargeDescription: (limit: number) =>
         `At most ${nEn(limit, "row", "rows")} can be copied. Please export for more.`,
     copiedRows: (rows: number) => `${nEn(rows, "row", "rows")} copied`,
+    mixedColumns: "Selection cannot be copied",
+    mixedColumnsDescription:
+        "The selected ranges span different columns. Select whole rows or ranges with the same columns.",
     editCell: (column: string) => `Edit ${column}`,
     loadFailed: "Rows could not be loaded",
     keys: {

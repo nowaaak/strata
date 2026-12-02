@@ -22,7 +22,7 @@ import {
 import { ROW_HEIGHTS } from "@/features/settings/theme";
 import { useSettings } from "@/features/settings/useSettings";
 import { useT } from "@/i18n";
-import { modLabel } from "@/lib/shortcuts";
+import { IS_MAC, modLabel } from "@/lib/shortcuts";
 import { isJsonDocument } from "@/lib/json";
 import { cn } from "@/lib/utils";
 import {
@@ -34,13 +34,27 @@ import {
     toTsv,
 } from "./format";
 import type { RowCache } from "./rowCache";
+import {
+    addRange,
+    containsCell,
+    containsRow,
+    countRows,
+    coversFullRows,
+    extendActive,
+    isRowFullySelected,
+    removeCell,
+    removeRow,
+    rowIntervals,
+    rowList,
+    selectionBounds,
+    sharedColumns,
+    single,
+    type CellPos,
+    type Selection,
+} from "./selection";
 
 const HEADER_HEIGHT = 34;
 const COPY_LIMIT = 100_000;
-
-export type CellPos = { row: number; col: number };
-type Selection = { anchor: CellPos; focus: CellPos };
-type Bounds = { r0: number; r1: number; c0: number; c1: number };
 
 export type GridEdits = {
     updates: ReadonlyMap<number, ReadonlyMap<number, string | null>>;
@@ -73,17 +87,16 @@ type DataGridProps = {
     links?: GridLink[];
 };
 
-function bounds(selection: Selection): Bounds {
-    return {
-        r0: Math.min(selection.anchor.row, selection.focus.row),
-        r1: Math.max(selection.anchor.row, selection.focus.row),
-        c0: Math.min(selection.anchor.col, selection.focus.col),
-        c1: Math.max(selection.anchor.col, selection.focus.col),
-    };
-}
-
 function clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value));
+}
+
+function isAdditive(event: MouseEvent): boolean {
+    return IS_MAC ? event.metaKey : event.ctrlKey;
+}
+
+function cellSelection(cell: CellPos): Selection {
+    return single({ anchor: cell, focus: cell });
 }
 
 export function DataGrid({
@@ -165,9 +178,11 @@ export function DataGrid({
         return data ? (data[col] ?? null) : undefined;
     };
 
-    const range = selection ? bounds(selection) : null;
-    const isSelected = (row: number, col: number) =>
-        range !== null && row >= range.r0 && row <= range.r1 && col >= range.c0 && col <= range.c1;
+    const areas = selectionBounds(selection);
+    const intervals = rowIntervals(areas);
+    const selectedRowCount = countRows(intervals);
+    const focusCell = selection?.active.focus ?? null;
+    const isSelected = (row: number, col: number) => containsCell(areas, row, col);
 
     const focusGrid = () => scrollRef.current?.focus({ preventScroll: true });
 
@@ -177,7 +192,7 @@ export function DataGrid({
     };
 
     const focusLinks = (() => {
-        const focus = selection?.focus;
+        const focus = focusCell;
         if (!focus || focus.row >= rowCount) {
             return [];
         }
@@ -223,49 +238,53 @@ export function DataGrid({
         }
         setEditing(null);
         if (move) {
-            setSelection({ anchor: move, focus: move });
+            setSelection(cellSelection(move));
             reveal(move);
         }
         focusGrid();
     };
 
     const copy = async (withHeader: boolean) => {
-        if (!range || columns.length === 0) {
+        if (areas.length === 0 || columns.length === 0) {
             return;
         }
-        const count = range.r1 - range.r0 + 1;
-        if (count > COPY_LIMIT) {
+        if (selectedRowCount > COPY_LIMIT) {
             toast.error(t.grid.tooLarge, {
                 description: t.grid.tooLargeDescription(COPY_LIMIT),
             });
             return;
         }
+        const cols = sharedColumns(areas);
+        if (!cols) {
+            toast.error(t.grid.mixedColumns, {
+                description: t.grid.mixedColumnsDescription,
+            });
+            return;
+        }
         try {
-            const realEnd = Math.min(range.r1, rowCount - 1);
-            const fetched = range.r0 <= realEnd ? await cache.rows(range.r0, realEnd) : [];
             const rows: (string | null | undefined)[][] = [];
-            for (let row = range.r0; row <= range.r1; row += 1) {
-                const cells: (string | null | undefined)[] = [];
-                for (let col = range.c0; col <= range.c1; col += 1) {
-                    if (row >= rowCount) {
-                        cells.push(inserted[row - rowCount]?.[col]);
-                        continue;
-                    }
+            for (const interval of intervals) {
+                const realEnd = Math.min(interval.to, rowCount - 1);
+                const fetched =
+                    interval.from <= realEnd ? await cache.rows(interval.from, realEnd) : [];
+                for (let row = interval.from; row <= interval.to; row += 1) {
                     const update = editor?.edits.updates.get(row);
-                    cells.push(
-                        update?.has(col)
-                            ? update.get(col)
-                            : (fetched[row - range.r0]?.[col] ?? null),
+                    rows.push(
+                        cols.map((col) => {
+                            if (row >= rowCount) {
+                                return inserted[row - rowCount]?.[col];
+                            }
+                            return update?.has(col)
+                                ? update.get(col)
+                                : (fetched[row - interval.from]?.[col] ?? null);
+                        }),
                     );
                 }
-                rows.push(cells);
             }
-            const header = withHeader
-                ? columns.slice(range.c0, range.c1 + 1).map((column) => column.name)
-                : null;
+            const header = withHeader ? cols.map((col) => columns[col]?.name ?? "") : null;
             await navigator.clipboard.writeText(toTsv(header, rows));
-            if (count > 1) {
-                toast.success(t.grid.copiedRows(count));
+            if (selectedRowCount > 1) {
+                toast.success(t.grid.copiedRows(selectedRowCount));
             }
         } catch (error) {
             toast.error(t.common.copyFailed, {
@@ -274,17 +293,8 @@ export function DataGrid({
         }
     };
 
-    const fullRows = range !== null && range.c0 === 0 && range.c1 === columns.length - 1;
-    const selectedRows = () => {
-        if (!range) {
-            return [];
-        }
-        const rows: number[] = [];
-        for (let row = range.r0; row <= range.r1; row += 1) {
-            rows.push(row);
-        }
-        return rows;
-    };
+    const fullRows = coversFullRows(areas, columns.length);
+    const selectedRows = () => rowList(intervals);
 
     const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
         if (editing || totalRows === 0 || columns.length === 0) {
@@ -299,13 +309,15 @@ export function DataGrid({
         }
         if (ctrl && key.toLowerCase() === "a") {
             event.preventDefault();
-            setSelection({
-                anchor: { row: 0, col: 0 },
-                focus: { row: totalRows - 1, col: columns.length - 1 },
-            });
+            setSelection(
+                single({
+                    anchor: { row: 0, col: 0 },
+                    focus: { row: totalRows - 1, col: columns.length - 1 },
+                }),
+            );
             return;
         }
-        const focus = selection?.focus ?? { row: 0, col: 0 };
+        const focus = focusCell ?? { row: 0, col: 0 };
         if ((key === "Enter" || key === "F2") && selection) {
             event.preventDefault();
             startEdit(focus);
@@ -361,9 +373,7 @@ export function DataGrid({
             col: clamp(next.col, 0, columns.length - 1),
         };
         const extend = event.shiftKey && key !== "Tab" && selection !== null;
-        setSelection(
-            extend ? { anchor: selection.anchor, focus: cell } : { anchor: cell, focus: cell },
-        );
+        setSelection(extend ? extendActive(selection, cell) : cellSelection(cell));
         reveal(cell);
     };
 
@@ -376,11 +386,17 @@ export function DataGrid({
         }
         focusGrid();
         dragging.current = "cells";
-        setSelection((current) =>
-            event.shiftKey && current
-                ? { anchor: current.anchor, focus: cell }
-                : { anchor: cell, focus: cell },
-        );
+        const range = { anchor: cell, focus: cell };
+        if (event.shiftKey && selection) {
+            setSelection(extendActive(selection, cell));
+        } else if (isAdditive(event) && selection && isSelected(cell.row, cell.col)) {
+            dragging.current = null;
+            setSelection(removeCell(selection, cell));
+        } else if (isAdditive(event)) {
+            setSelection(addRange(selection, range));
+        } else {
+            setSelection(single(range));
+        }
     };
 
     const onRowHeaderMouseDown = (event: MouseEvent, row: number) => {
@@ -388,13 +404,26 @@ export function DataGrid({
             return;
         }
         focusGrid();
-        dragging.current = "rows";
         const last = columns.length - 1;
-        setSelection((current) =>
-            event.shiftKey && current
-                ? { anchor: { row: current.anchor.row, col: 0 }, focus: { row, col: last } }
-                : { anchor: { row, col: 0 }, focus: { row, col: last } },
-        );
+        const range = { anchor: { row, col: 0 }, focus: { row, col: last } };
+        if (event.shiftKey && selection) {
+            dragging.current = "rows";
+            setSelection({
+                ...selection,
+                active: {
+                    anchor: { row: selection.active.anchor.row, col: 0 },
+                    focus: { row, col: last },
+                },
+            });
+            return;
+        }
+        if (isAdditive(event) && selection && isRowFullySelected(areas, row, columns.length)) {
+            dragging.current = null;
+            setSelection(removeRow(selection, row));
+            return;
+        }
+        dragging.current = "rows";
+        setSelection(isAdditive(event) ? addRange(selection, range) : single(range));
     };
 
     const onCellEnter = (cell: CellPos) => {
@@ -403,12 +432,12 @@ export function DataGrid({
             return;
         }
         const focus = mode === "rows" ? { row: cell.row, col: columns.length - 1 } : cell;
-        setSelection((current) => (current ? { ...current, focus } : current));
+        setSelection((current) => (current ? extendActive(current, focus) : current));
     };
 
     const onContextMenu = (cell: CellPos) => {
         if (!isSelected(cell.row, cell.col)) {
-            setSelection({ anchor: cell, focus: cell });
+            setSelection(cellSelection(cell));
         }
     };
 
@@ -441,8 +470,8 @@ export function DataGrid({
     const canEditFocus =
         editor !== null &&
         editor !== undefined &&
-        selection !== null &&
-        editor.canEdit(selection.focus.col);
+        focusCell !== null &&
+        editor.canEdit(focusCell.col);
 
     return (
         <ContextMenu>
@@ -542,8 +571,7 @@ export function DataGrid({
                             const isInserted = row >= rowCount;
                             const isDeleted =
                                 !isInserted && (editor?.edits.deleted.has(row) ?? false);
-                            const rowSelected =
-                                range !== null && row >= range.r0 && row <= range.r1;
+                            const rowSelected = containsRow(areas, row);
                             return (
                                 <div
                                     key={virtualRow.key}
@@ -583,8 +611,7 @@ export function DataGrid({
                                             const value = valueAt(row, col);
                                             const selected = isSelected(row, col);
                                             const focused =
-                                                selection?.focus.row === row &&
-                                                selection.focus.col === col;
+                                                focusCell?.row === row && focusCell.col === col;
                                             const changed =
                                                 !isInserted &&
                                                 (editor?.edits.updates.get(row)?.has(col) ?? false);
@@ -695,13 +722,13 @@ export function DataGrid({
                 </div>
             </ContextMenuTrigger>
             <ContextMenuContent className="w-60">
-                <ContextMenuItem disabled={!range} onSelect={() => void copy(false)}>
+                <ContextMenuItem disabled={!selection} onSelect={() => void copy(false)}>
                     {t.grid.copy}
                     <ContextMenuShortcut>
                         {t.grid.keys.copy(modLabel(t.common.ctrl))}
                     </ContextMenuShortcut>
                 </ContextMenuItem>
-                <ContextMenuItem disabled={!range} onSelect={() => void copy(true)}>
+                <ContextMenuItem disabled={!selection} onSelect={() => void copy(true)}>
                     {t.grid.copyWithHeaders}
                     <ContextMenuShortcut>
                         {t.grid.keys.copyWithHeaders(modLabel(t.common.ctrl))}
@@ -723,7 +750,7 @@ export function DataGrid({
                         <ContextMenuSeparator />
                         <ContextMenuItem
                             disabled={!canEditFocus}
-                            onSelect={() => selection && startEdit(selection.focus)}
+                            onSelect={() => focusCell && startEdit(focusCell)}
                         >
                             {t.grid.edit}
                             <ContextMenuShortcut>{t.grid.keys.edit}</ContextMenuShortcut>
@@ -731,11 +758,11 @@ export function DataGrid({
                         <ContextMenuItem
                             disabled={!canEditFocus}
                             onSelect={() => {
-                                if (selection) {
-                                    const value = valueAt(selection.focus.row, selection.focus.col);
+                                if (focusCell) {
+                                    const value = valueAt(focusCell.row, focusCell.col);
                                     editor.onOpenEditor(
-                                        selection.focus.row,
-                                        selection.focus.col,
+                                        focusCell.row,
+                                        focusCell.col,
                                         value ?? null,
                                     );
                                 }
@@ -746,8 +773,7 @@ export function DataGrid({
                         <ContextMenuItem
                             disabled={!canEditFocus}
                             onSelect={() =>
-                                selection &&
-                                editor.onEdit(selection.focus.row, selection.focus.col, null)
+                                focusCell && editor.onEdit(focusCell.row, focusCell.col, null)
                             }
                         >
                             {t.grid.setNull}
@@ -755,10 +781,10 @@ export function DataGrid({
                         <ContextMenuSeparator />
                         <ContextMenuItem
                             variant="destructive"
-                            disabled={!range}
+                            disabled={!selection}
                             onSelect={() => editor.onDeleteRows(selectedRows())}
                         >
-                            {range && range.r1 > range.r0 ? t.grid.deleteRows : t.grid.deleteRow}
+                            {selectedRowCount > 1 ? t.grid.deleteRows : t.grid.deleteRow}
                             <ContextMenuShortcut>{t.grid.keys.delete}</ContextMenuShortcut>
                         </ContextMenuItem>
                     </>
