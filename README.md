@@ -53,7 +53,7 @@ To publish a version:
 1. Raise `version` in `package.json`.
 2. Commit, then tag and push: `git tag v0.2.0 && git push origin master v0.2.0`.
 
-The release workflow checks that the tag matches the version and builds Windows, macOS (Apple silicon and Intel) and Linux in parallel into a draft release. Each build signs its update and adds itself to `latest.json`. A last job publishes the release only when every platform succeeded, so the updater never sees a half finished `latest.json`. It needs the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+The release workflow checks that the tag matches the version and creates one draft release for the tag before any build starts. Windows, macOS (Apple silicon and Intel) and Linux are then built in parallel into that draft. Each build signs its update and adds itself to `latest.json`. A last job checks that `latest.json` lists Windows, both macOS targets and Linux, and only then publishes the release, so the updater never sees a half finished `latest.json`. If more than one release exists for the tag, the workflow stops until the extra ones are deleted. It needs the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
 The first install uses the setup `.exe` on Windows, the `.dmg` on macOS and the `.AppImage`, `.deb` or `.rpm` on Linux. Only the AppImage updates itself on Linux, `.deb` and `.rpm` are updated by installing the new package.
 

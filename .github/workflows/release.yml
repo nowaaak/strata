@@ -7,8 +7,56 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  create-release:
+    runs-on: ubuntu-24.04
+    outputs:
+      release-id: ${{ steps.release.outputs.id }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check that the tag matches the app version
+        run: |
+          version="v$(node -p "require('./package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+
+      - name: Create the draft release once for every build
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY: |
+            Strata is a desktop client for MySQL, MariaDB, PostgreSQL and SQLite.
+
+            Installed versions update themselves. For a first install, download the file for your system below: the setup `.exe` for Windows, the `.dmg` for macOS (aarch64 for Apple silicon, x64 for Intel) and the `.AppImage`, `.deb` or `.rpm` for Linux. Only the AppImage updates itself on Linux.
+        run: |
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .id")
+          count=$(printf '%s' "$existing" | grep -c . || true)
+          if [ "$count" -gt 1 ]; then
+            echo "There are $count releases for $GITHUB_REF_NAME, delete the extra ones first"
+            exit 1
+          fi
+          if [ "$count" -eq 1 ]; then
+            id="$existing"
+          else
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$GITHUB_REF_NAME" \
+              -f name="Strata $GITHUB_REF_NAME" \
+              -f body="$RELEASE_BODY" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -47,36 +95,35 @@ jobs:
 
       - run: npm ci
 
-      - name: Check that the tag matches the app version
-        shell: bash
-        run: |
-          version="v$(node -p "require('./package.json').version")"
-          if [ "$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package.json version $version"
-            exit 1
-          fi
-
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Strata ${{ github.ref_name }}
-          releaseBody: |
-            Strata is a desktop client for MySQL, MariaDB, PostgreSQL and SQLite.
-
-            Installed versions update themselves. For a first install, download the file for your system below: the setup `.exe` for Windows, the `.dmg` for macOS (aarch64 for Apple silicon, x64 for Intel) and the `.AppImage`, `.deb` or `.rpm` for Linux. Only the AppImage updates itself on Linux.
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release-id }}
           args: ${{ matrix.args }}
 
   publish:
-    needs: build
+    needs: [create-release, build]
     runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_ID: ${{ needs.create-release.outputs.release-id }}
     steps:
+      - name: Check that latest.json lists every platform
+        run: |
+          url=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.assets[] | select(.name == "latest.json") | .url')
+          if [ -z "$url" ]; then
+            echo "The release has no latest.json"
+            exit 1
+          fi
+          gh api -H "Accept: application/octet-stream" "$url" > latest.json
+          missing=$(jq -r '["windows-x86_64-nsis", "darwin-aarch64", "darwin-x86_64", "linux-x86_64"] - (.platforms | keys) | .[]' latest.json)
+          if [ -n "$missing" ]; then
+            echo "latest.json is missing these platforms: $missing"
+            exit 1
+          fi
+
       - name: Publish the release once every platform is built
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --silent
