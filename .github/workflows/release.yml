@@ -8,7 +8,36 @@ permissions:
   contents: write
 
 jobs:
+  # Create the draft release once, before any build starts. When every build job
+  # created it on its own, two jobs could race and each make a draft with the
+  # same tag, splitting the assets and latest.json across two releases (v0.10.1).
+  create-release:
+    runs-on: ubuntu-24.04
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - name: Create the draft release, or reuse it on a re-run
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_BODY: |
+            Strata is a desktop client for MySQL, MariaDB, PostgreSQL and SQLite.
+
+            Installed versions update themselves. For a first install, download the file for your system below: the setup `.exe` for Windows, the `.dmg` for macOS (aarch64 for Apple silicon, x64 for Intel) and the `.AppImage`, `.deb` or `.rpm` for Linux. Only the AppImage updates itself on Linux.
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq "[.[] | select(.tag_name == \"$GITHUB_REF_NAME\")][0].id // empty")
+          if [ -z "$id" ]; then
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$GITHUB_REF_NAME" \
+              -f name="Strata $GITHUB_REF_NAME" \
+              -f body="$RELEASE_BODY" \
+              -F draft=true -F prerelease=false --jq .id)
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -62,21 +91,32 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Strata ${{ github.ref_name }}
-          releaseBody: |
-            Strata is a desktop client for MySQL, MariaDB, PostgreSQL and SQLite.
-
-            Installed versions update themselves. For a first install, download the file for your system below: the setup `.exe` for Windows, the `.dmg` for macOS (aarch64 for Apple silicon, x64 for Intel) and the `.AppImage`, `.deb` or `.rpm` for Linux. Only the AppImage updates itself on Linux.
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
 
   publish:
-    needs: build
+    needs: [create-release, build]
     runs-on: ubuntu-24.04
     steps:
+      - name: Check that the updater manifest covers every platform
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            --jq '.assets[] | select(.name == "latest.json") | .id')
+          [ -n "$asset" ] || { echo "latest.json is missing from the release"; exit 1; }
+          gh api -H "Accept: application/octet-stream" \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$asset" > latest.json
+          missing=0
+          for p in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64; do
+            jq -e --arg p "$p" '.platforms[$p]' latest.json > /dev/null \
+              || { echo "latest.json has no entry for $p"; missing=1; }
+          done
+          exit $missing
+
       - name: Publish the release once every platform is built
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false -f make_latest=true --silent
