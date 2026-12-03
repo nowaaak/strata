@@ -93,7 +93,15 @@ jobs:
         with:
           key: ${{ matrix.args }}
 
-      - run: npm ci
+      - name: Install npm packages
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            npm ci && exit 0
+            echo "npm ci failed on attempt $attempt, retrying in 20 seconds"
+            sleep 20
+          done
+          exit 1
 
       - uses: tauri-apps/tauri-action@v0
         env:
