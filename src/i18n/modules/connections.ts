@@ -94,6 +94,8 @@ export const de = {
         passphrase: "Passphrase (optional)",
         keyFile: "Schlüsseldatei",
         browse: "Auswählen…",
+        keyFileHint:
+            "Strata legt beim Speichern eine eigene Kopie an. Das Original wird danach nicht mehr gebraucht.",
         hostKey: "Vertrauter Server-Schlüssel",
         hostKeyNone: "Noch keiner, wird beim ersten Verbinden bestätigt",
         forget: "Vergessen",
@@ -229,6 +231,8 @@ export const en: typeof de = {
         passphrase: "Passphrase (optional)",
         keyFile: "Key file",
         browse: "Browse…",
+        keyFileHint:
+            "Strata keeps its own copy when you save. The original is no longer needed after that.",
         hostKey: "Trusted server key",
         hostKeyNone: "None yet, confirmed on the first connect",
         forget: "Forget",

@@ -7,6 +7,7 @@ mod fsutil;
 pub mod graph;
 pub mod history;
 pub mod import;
+mod keyfiles;
 pub mod processes;
 pub mod profiles;
 mod rebuild;

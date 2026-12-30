@@ -674,6 +674,9 @@ function ConnectionForm({
                                                 {sshText.browse}
                                             </Button>
                                         </div>
+                                        <p className="text-xs text-muted-foreground">
+                                            {sshText.keyFileHint}
+                                        </p>
                                     </div>
                                 )}
                                 <div className="col-span-6 flex flex-col gap-1.5">

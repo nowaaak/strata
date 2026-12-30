@@ -66,7 +66,7 @@ A profile can carry an `SshConfig`. `strata_core::ssh` uses `russh` with the `ri
 
 Host keys follow trust on first use. The profile stores the SHA256 fingerprint of the trusted key. Without one the connect fails with `ssh_host_key_unknown` and the fingerprint in `detail`, and the UI asks the user to trust it. A different key fails with `ssh_host_key_changed` and is never accepted automatically. The user has to forget the stored key in the connection dialog first. Changing the SSH host or port in the dialog also forgets it.
 
-The SSH password or key passphrase is a second keyring entry (`{profile id}#ssh`), separate from the database password. Key files are read from disk on every connect and never copied. Integration tests in `crates/strata-core/tests/ssh.rs` run against the `ssh` service from `docker-compose.test.yml`.
+The SSH password or key passphrase is a second keyring entry (`{profile id}#ssh`), separate from the database password. Saving a profile copies its key file into `keys` in the app data folder, named after the profile with a random suffix, and the profile points to that copy. The original is never changed or deleted. The copy keeps the format and passphrase of the original, so a key without a passphrase is stored unencrypted, readable only for the owner on macOS and Linux and with the inherited permissions of the user folder on Windows. A copy is removed when its profile is deleted or gets another key, unless another profile still uses it. Paths from older versions are imported on the next save, and stay as they are when the file cannot be read. Integration tests in `crates/strata-core/tests/ssh.rs` run against the `ssh` service from `docker-compose.test.yml`.
 
 ## Structure changes
 

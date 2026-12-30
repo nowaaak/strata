@@ -6,6 +6,7 @@ use tokio::sync::RwLock;
 use ts_rs::TS;
 
 use crate::fsutil::{read_json_or_default, write_json_atomic};
+use crate::keyfiles::KeyFiles;
 use crate::secrets::SecretStore;
 use crate::{CoreError, CoreResult};
 
@@ -128,6 +129,7 @@ struct ProfileFile {
 
 pub struct ProfileStore {
     path: PathBuf,
+    keys: KeyFiles,
     profiles: RwLock<Vec<ConnectionProfile>>,
     secrets: Arc<dyn SecretStore>,
 }
@@ -137,6 +139,7 @@ impl ProfileStore {
         let path = path.into();
         let file: ProfileFile = read_json_or_default(&path).await?;
         Ok(Self {
+            keys: KeyFiles::new(path.with_file_name("keys")),
             path,
             profiles: RwLock::new(file.profiles),
             secrets,
@@ -175,8 +178,33 @@ impl ProfileStore {
             )));
         }
 
-        self.apply_password(&profile, &password)?;
-        self.apply_ssh_secret(&profile, &ssh_secret)?;
+        let previous = existing.map(|index| profiles[index].clone());
+        let imported = self.import_key(&mut profile, previous.as_ref()).await?;
+        if let Err(err) = self
+            .persist(&mut profiles, existing, &profile, &password, &ssh_secret)
+            .await
+        {
+            if let Some(path) = imported {
+                self.keys.remove(&path).await;
+            }
+            return Err(err);
+        }
+        if let Some(previous) = previous {
+            self.remove_unused_key(&previous, &profiles).await;
+        }
+        Ok(profile)
+    }
+
+    async fn persist(
+        &self,
+        profiles: &mut Vec<ConnectionProfile>,
+        existing: Option<usize>,
+        profile: &ConnectionProfile,
+        password: &PasswordUpdate,
+        ssh_secret: &PasswordUpdate,
+    ) -> CoreResult<()> {
+        self.apply_password(profile, password)?;
+        self.apply_ssh_secret(profile, ssh_secret)?;
 
         let mut next = profiles.clone();
         match existing {
@@ -195,11 +223,60 @@ impl ProfileStore {
             return Err(err);
         }
         *profiles = file.profiles;
-        Ok(profile)
+        Ok(())
+    }
+
+    async fn import_key(
+        &self,
+        profile: &mut ConnectionProfile,
+        previous: Option<&ConnectionProfile>,
+    ) -> CoreResult<Option<String>> {
+        let unchanged = previous.and_then(key_path) == key_path(profile);
+        let name = profile.name.clone();
+        let Some(SshConfig {
+            auth: SshAuth::KeyFile { path },
+            ..
+        }) = profile.ssh.as_mut()
+        else {
+            return Ok(None);
+        };
+        if self.keys.contains(path) {
+            return Ok(None);
+        }
+        match self.keys.import(path, &name).await {
+            Ok(copy) => {
+                path.clone_from(&copy);
+                Ok(Some(copy))
+            }
+            Err(err) if unchanged => {
+                tracing::warn!(error = %err, "could not import the unchanged SSH key file");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn remove_unused_key(
+        &self,
+        previous: &ConnectionProfile,
+        profiles: &[ConnectionProfile],
+    ) {
+        let Some(path) = key_path(previous) else {
+            return;
+        };
+        if self.keys.contains(path)
+            && !profiles
+                .iter()
+                .filter_map(key_path)
+                .any(|used| self.keys.same_file(used, path))
+        {
+            self.keys.remove(path).await;
+        }
     }
 
     pub async fn delete(&self, id: &str) -> CoreResult<()> {
         let mut profiles = self.profiles.write().await;
+        let removed = profiles.iter().find(|profile| profile.id == id).cloned();
         let next: Vec<ConnectionProfile> = profiles
             .iter()
             .filter(|profile| profile.id != id)
@@ -213,6 +290,9 @@ impl ProfileStore {
         let file = ProfileFile { profiles: next };
         write_json_atomic(&self.path, &file).await?;
         *profiles = file.profiles;
+        if let Some(removed) = removed {
+            self.remove_unused_key(&removed, &profiles).await;
+        }
         self.secrets.delete(id)?;
         self.secrets.delete(&ssh_secret_key(id))
     }
@@ -342,6 +422,13 @@ impl ProfileStore {
             PasswordUpdate::Set { value } => self.secrets.set(&profile.id, value),
             PasswordUpdate::Clear => self.secrets.delete(&profile.id),
         }
+    }
+}
+
+fn key_path(profile: &ConnectionProfile) -> Option<&str> {
+    match profile.ssh.as_ref().map(|ssh| &ssh.auth) {
+        Some(SshAuth::KeyFile { path }) => Some(path),
+        _ => None,
     }
 }
 
@@ -748,5 +835,116 @@ mod tests {
                 .kind(),
             "invalid_input"
         );
+    }
+
+    const KEY: &str =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+
+    fn with_key(path: &std::path::Path) -> ConnectionProfile {
+        let mut profile = sample();
+        profile.name = "NPulse / Prod".into();
+        profile.ssh = Some(SshConfig {
+            host: "bastion".into(),
+            port: 22,
+            user: "deploy".into(),
+            auth: SshAuth::KeyFile {
+                path: path.display().to_string(),
+            },
+            host_key: None,
+        });
+        profile
+    }
+
+    async fn save(store: &ProfileStore, profile: ConnectionProfile) -> ConnectionProfile {
+        store
+            .save(profile, PasswordUpdate::Keep, PasswordUpdate::Keep)
+            .await
+            .unwrap()
+    }
+
+    fn key_count(dir: &tempfile::TempDir) -> usize {
+        std::fs::read_dir(dir.path().join("keys")).map_or(0, Iterator::count)
+    }
+
+    #[tokio::test]
+    async fn key_files_are_copied_once_and_survive_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = store(&dir).await;
+        let original = dir.path().join("test.ppk");
+        std::fs::write(&original, KEY).unwrap();
+
+        let saved = save(&store, with_key(&original)).await;
+        let copy = PathBuf::from(key_path(&saved).unwrap());
+        assert_eq!(copy.parent().unwrap(), dir.path().join("keys"));
+        let name = copy.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("npulse-prod-"));
+        assert!(name.ends_with(".ppk"));
+        assert!(original.exists());
+
+        std::fs::remove_file(&original).unwrap();
+        let again = save(&store, saved.clone()).await;
+        assert_eq!(again, saved);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), KEY);
+        assert_eq!(key_count(&dir), 1);
+    }
+
+    #[tokio::test]
+    async fn unused_key_copies_are_removed_and_shared_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = store(&dir).await;
+        let original = dir.path().join("id_ed25519");
+        std::fs::write(&original, KEY).unwrap();
+
+        let first = save(&store, with_key(&original)).await;
+        let copy = PathBuf::from(key_path(&first).unwrap());
+        let second = save(&store, with_key(&copy)).await;
+        assert_eq!(key_path(&second), key_path(&first));
+
+        store.delete(&first.id).await.unwrap();
+        assert!(copy.exists());
+
+        let mut replaced = with_key(&original);
+        replaced.id = second.id.clone();
+        let replaced = save(&store, replaced).await;
+        assert!(!copy.exists());
+        assert_eq!(key_count(&dir), 1);
+
+        store.delete(&replaced.id).await.unwrap();
+        assert_eq!(key_count(&dir), 0);
+        assert!(original.exists());
+    }
+
+    #[tokio::test]
+    async fn unreadable_keys_are_refused_unless_the_path_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let mut legacy = with_key(&missing);
+        legacy.id = "legacy".into();
+        std::fs::write(
+            dir.path().join("profiles.json"),
+            serde_json::to_vec(&ProfileFile {
+                profiles: vec![legacy.clone()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (store, _) = store(&dir).await;
+
+        legacy.name = "Renamed".into();
+        let renamed = save(&store, legacy).await;
+        assert_eq!(renamed.name, "Renamed");
+        assert_eq!(key_path(&renamed), missing.to_str());
+
+        let public = dir.path().join("id_ed25519.pub");
+        std::fs::write(&public, "ssh-ed25519 AAAA").unwrap();
+        for (path, kind) in [(&missing, "io"), (&public, "invalid_input")] {
+            let err = store
+                .save(with_key(path), PasswordUpdate::Keep, PasswordUpdate::Keep)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+        assert_eq!(store.list().await.len(), 1);
+        assert_eq!(key_count(&dir), 0);
     }
 }
